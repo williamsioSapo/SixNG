@@ -11,13 +11,14 @@
 //!     +0x20 array of lights (f54b227b), +0x30 second light array
 //! light f54b227b (672 B): +0x120 vec3 position (local to the archetype),
 //!     +0x1A0 / +0x1AC direction / tangent, +0x288 u8[3] RGB colour
-//!     (+0x282, +0x285 two more colours), other fields by hash
+//!     (+0x282, +0x285 two more colours), other fields by hash; the bulb
+//!     model the engine puts inside the lamp: see [`Bulb`]
 //! ```
 //! Pool reference: u64, 1-based block index in bits 0..12, byte offset in
 //! bits 20+ (see `Meta::ptr`).
 use crate::meta7a::{Meta, ENTITY};
 use crate::resource::Resource;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const ARCHETYPE: u32 = 0x82d6_fc83;
@@ -39,7 +40,7 @@ pub struct Light {
     /// `CLightAttrDef`).
     pub direction: [f32; 3],
     pub tangent: [f32; 3],
-    /// vec4 at +0x00 (unknown).
+    /// vec4 at +0x00: the rotation of the light's bulb (see [`Bulb`]).
     pub v0: [f32; 4],
     /// Field names are the case-sensitive joaat of the GTA V `CLightAttr`
     /// names; the hashed originals stay in `fields`.
@@ -69,8 +70,85 @@ pub struct Light {
     /// `extents` (`2d3f79c0`, an inline array of three floats): the capsule
     /// size.
     pub extents: [f32; 3],
+    /// The bulb the engine places with this light (`None` = no key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulb: Option<Bulb>,
     /// Every scalar field by hash.
     pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+/// The bulb model that goes with a light. It is not part of the lamp's model:
+/// the engine creates it at run time, places it in the light's axes and drives
+/// its emission from the light.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Bulb {
+    /// `93c52d2c` (+0x194): key into the bulb table (see [`bulb_models`]).
+    pub key: u32,
+    /// `52a89335` (+0x17C): offset in the light's axes, metres.
+    pub offset: [f32; 3],
+    /// `26854738` (+0x00): rotation (x, y, z, w) in the light's axes.
+    pub rotation: [f32; 4],
+    /// `cf0de827` (+0x188).
+    pub scale: [f32; 3],
+    /// `85e38c38` (+0x198): brightness multiplier of the bulb alone.
+    pub intensity: f32,
+    /// `3ddb9fa8` (+0x19C): 0 = the light's colour, 1 = its grey.
+    pub desaturation: f32,
+}
+
+impl Light {
+    /// Bulb position and rotation (x, y, z, w) in the space of
+    /// [`Light::position`]. The light's axes are tangent, direction x tangent
+    /// and direction.
+    pub fn bulb_placement(&self) -> Option<([f32; 3], [f32; 4])> {
+        use glam::{Mat3, Quat, Vec3};
+        let b = self.bulb.as_ref()?;
+        let (d, t) = (Vec3::from(self.direction).normalize_or_zero(), Vec3::from(self.tangent).normalize_or_zero());
+        let axes = Mat3::from_cols(t, d.cross(t), d);
+        // Direction and tangent must span real axes.
+        if (axes.determinant() - 1.0).abs() > 0.01 {
+            return None;
+        }
+        let q = Quat::from_array(b.rotation);
+        let q = if q.length_squared() > 1e-6 { q.normalize() } else { Quat::IDENTITY };
+        let p = Vec3::from(self.position) + axes * Vec3::from(b.offset);
+        Some((p.to_array(), (Quat::from_mat3(&axes) * q).to_array()))
+    }
+
+    /// What the light multiplies the bulb material's emission by (that is, on
+    /// top of `emissivemultiplier`): intensity times tint. Run-time factors
+    /// (flicker, hour, script) are 1 here, and the tint is the stored byte / 255.
+    pub fn bulb_emission(&self) -> Option<[f32; 3]> {
+        let b = self.bulb.as_ref()?;
+        let c = u32::from_str_radix(&self.colour, 16).ok()?;
+        let c = [16, 8, 0].map(|k| (c >> k & 0xFF) as f32 / 255.0);
+        let grey = 0.2125 * c[0] + 0.7154 * c[1] + 0.0721 * c[2];
+        Some(c.map(|x| (x + (grey - x) * b.desaturation) * self.intensity * b.intensity))
+    }
+}
+
+/// Bulb key -> model name hash, from the decoded bulb table (a meta resource of
+/// `data.rpf`; map entries `Key` / `Item` with a `modelName`). Many keys are the
+/// model's own hash; entries without a model are left out.
+pub fn bulb_models(table: &serde_json::Value) -> BTreeMap<u32, u32> {
+    fn walk(v: &serde_json::Value, out: &mut BTreeMap<u32, u32>) {
+        match v {
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            serde_json::Value::Object(o) => {
+                let model = o.get("Item").and_then(|i| i.get("modelName")).and_then(|x| x.as_u64());
+                if let (Some(k), Some(m)) = (o.get("Key").and_then(|x| x.as_u64()), model) {
+                    if m != 0 {
+                        out.insert(k as u32, m as u32);
+                    }
+                }
+                o.values().for_each(|x| walk(x, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(table, &mut out);
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +193,15 @@ fn light_at(m: &Meta, o: usize) -> Light {
         f.insert(0x2d3f_79c0, serde_json::json!(e));
     }
     let extents = extents.unwrap_or_default();
+    let vec3 = |a: usize| [r.f32(o + a), r.f32(o + a + 4), r.f32(o + a + 8)];
+    let bulb = (r.u32(o + 0x194) != 0).then(|| Bulb {
+        key: r.u32(o + 0x194),
+        offset: vec3(0x17C),
+        rotation: [r.f32(o), r.f32(o + 4), r.f32(o + 8), r.f32(o + 12)],
+        scale: vec3(0x188),
+        intensity: r.f32(o + 0x198),
+        desaturation: r.f32(o + 0x19C),
+    });
     Light {
         position: [r.f32(o + 0x120), r.f32(o + 0x124), r.f32(o + 0x128)],
         colour: rgb(r, o + 0x288),
@@ -138,6 +225,7 @@ fn light_at(m: &Meta, o: usize) -> Light {
         time_flags: format!("{:06x}", r.u32(o + 0x144) & 0xFF_FFFF),
         night_only: { let t = r.u32(o + 0x144) & 0xFF_FFFF; t != 0 && t & 0x0F_FF80 == 0 },
         extents,
+        bulb,
         fields: f.into_iter().map(|(h, v)| (crate::meta7a::field_name(h), v)).collect(),
     }
 }
@@ -517,6 +605,56 @@ mod tests {
         assert!(!l.night_only);
         assert_eq!(l.fields.len(), 7);
     }
+    #[test]
+    fn bulb_fields_placement_and_emission() {
+        let mut sys = vec![0u8; 672];
+        let mut put = |o: usize, v: &[f32]| v.iter().enumerate().for_each(|(i, x)| sys[o + 4 * i..o + 4 * i + 4].copy_from_slice(&x.to_le_bytes()));
+        put(0x00, &[0.0, 0.0, 0.0, 1.0]);
+        put(0x44, &[50.0]);
+        put(0x120, &[1.0, 2.0, 3.0]);
+        put(0x17C, &[0.1, 0.2, -0.3]);
+        put(0x188, &[0.5, 0.5, 0.5]);
+        put(0x198, &[2.0, 0.0]);
+        put(0x1A0, &[1.0, 0.0, 0.0]); // direction +X
+        put(0x1AC, &[0.0, 0.0, -1.0]); // tangent -Z, so direction x tangent = +Y
+        sys[0x288..0x28B].copy_from_slice(&[255, 51, 0]);
+        let parse = |sys: Vec<u8>| {
+            let r = Resource { sys, gfx: vec![], gfx_base: 0 };
+            let members = vec![Member { hash: joaat("intensity"), off: 0x44, ty: 0x21, sub: 0, reference: 0, extra: 0 }];
+            let structs = [(LIGHT, StructDef { hash: LIGHT, size: 672, members })].into_iter().collect();
+            light_at(&Meta { r: &r, structs, blocks: vec![], pso: false }, 0)
+        };
+        // No key, no bulb.
+        assert!(parse(sys.clone()).bulb.is_none());
+        sys[0x194..0x198].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let mut l = parse(sys);
+        assert_eq!(l.bulb.as_ref().unwrap().key, 0x1234_5678);
+        assert_eq!(l.bulb.as_ref().unwrap().scale, [0.5; 3]);
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        let (p, q) = l.bulb_placement().unwrap();
+        assert!(near(&p, &[0.7, 2.2, 2.9]), "{p:?}");
+        // The bulb's own Z follows the light's direction.
+        assert!(near(&rotate(q, [0.0, 0.0, 1.0]), &l.direction), "{q:?}");
+        assert!(near(&rotate(q, [1.0, 0.0, 0.0]), &l.tangent), "{q:?}");
+        assert!(near(&l.bulb_emission().unwrap(), &[100.0, 20.0, 0.0]));
+        l.bulb.as_mut().unwrap().desaturation = 1.0;
+        let grey = 100.0 * (0.2125 + 0.7154 * 0.2);
+        assert!(near(&l.bulb_emission().unwrap().map(|x| x / 100.0), &[grey / 100.0; 3]));
+        // Unusable axes: no placement instead of a wrong one.
+        l.tangent = l.direction;
+        assert!(l.bulb_placement().is_none());
+    }
+
+    #[test]
+    fn bulb_table_resolves_keys() {
+        let t = serde_json::json!({"objects": {"00000100": [
+            {"Key": 7, "Item": {"modelName": 7}},
+            {"Key": 8, "Item": {"modelName": 99}},
+            {"Key": 9, "Item": {"modelName": 0}},
+        ]}});
+        assert_eq!(bulb_models(&t), [(7, 7), (8, 99)].into_iter().collect());
+    }
+
     #[test]
     fn soa_to_rows() {
         let v = serde_json::json!({"_struct": "793441f4", "a": [1, 2, 3], "b": [4.0, 5.0, 6.0], "boxes": [7], "sub": {"x": []}});

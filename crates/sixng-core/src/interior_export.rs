@@ -811,6 +811,7 @@ fn load_archetype_light_sets_jsonl(
                                             time_flags: lv["time_flags"].as_str().unwrap_or("ffffff").to_string(),
                                             night_only: lv["night_only"].as_bool().unwrap_or(false),
                                             extents: ext,
+                                            bulb: serde_json::from_value(lv["bulb"].clone()).ok(),
                                             fields: BTreeMap::new(),
                                         });
                                     }
