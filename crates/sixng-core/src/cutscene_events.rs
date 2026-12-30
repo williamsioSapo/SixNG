@@ -22,7 +22,7 @@
 //! - `0xfb8e1394`: audio/SFX trigger (`93ccb562` sound hash, `916bc3cb` kind enum, `8c733d8d` channel enum, `0c928991` position)
 //! - `0xc422913a` (`fwAnimSceneMusicEventData`): music cue (`fa288610` music hash)
 //! - `0x1e27ae1b` -> `d40d4130` -> `0xe9e8e1af`: 3-mode screen-texture override (Bink 2 `binkName`, `TTPF` UI hash `495e253b` + rotation `621b14c5`, or streamed TXD `9ab2e19a` + texture `e842b446`)
-//! - `0xfc7e63d7`: animated scene light (`06fb02f2` pos, `f9565146` dir, `colour`, `intensity`)
+//! - `0xfc7e63d7`: animated scene light (`06fb02f2` pos, `f9565146` dir, `colour`, `intensity`; `flags` = which of them count, see [`LightEvent`])
 //! - `0xfca61c6d` (`fwAnimSceneFadeEventData`): screen fade (`69d919fb` colour, `098ce013`/`938693b5` durations)
 //! - `0xa55010a3` (`fwAnimSceneHideEntityEventData`): hide entity interval
 //! - `0x9d90073c` (`fwAnimSceneFireWeaponEventData`): weapon fire (`8138e2ac` target entity, `2e034ec5` target pos)
@@ -227,6 +227,10 @@ pub struct ScreenOverrideEvent {
     pub material_hash: Option<String>,
 }
 
+/// The event stores every field, but the engine applies only the ones enabled in
+/// `flags`; the others keep the value of the light record. Bits read from the
+/// code: 0 position, 1 direction, 2 colour, 3 intensity, 5 falloff; 12 / 13 =
+/// multiply the light's colour / intensity instead of replacing it.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct LightEvent {
     pub start: f32,
@@ -237,6 +241,38 @@ pub struct LightEvent {
     pub direction: [f32; 3],
     pub colour: String,
     pub intensity: f32,
+    /// 16 hex digits; `None` when the struct has no such member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<String>,
+}
+
+impl LightEvent {
+    fn bit(&self, n: u32) -> Option<bool> {
+        let f = u64::from_str_radix(self.flags.as_deref()?, 16).ok()?;
+        Some(f >> n & 1 != 0)
+    }
+
+    /// Intensity of the light during the event; `base` is the light record's.
+    /// Without `flags` the event's value is used as it is.
+    pub fn intensity_over(&self, base: f32) -> f32 {
+        match (self.bit(3), self.bit(13)) {
+            (Some(false), _) => base,
+            (Some(true), Some(true)) => base * self.intensity,
+            _ => self.intensity,
+        }
+    }
+
+    /// Colour (RGB) of the light during the event; `base` is the light record's.
+    pub fn colour_over(&self, base: [u8; 3]) -> [u8; 3] {
+        // `colour` prints the little-endian word: AABBGGRR.
+        let Ok(c) = u32::from_str_radix(&self.colour, 16) else { return base };
+        let c = [c as u8, (c >> 8) as u8, (c >> 16) as u8];
+        match (self.bit(2), self.bit(12)) {
+            (Some(false), _) => base,
+            (Some(true), Some(true)) => std::array::from_fn(|i| ((base[i] as u32 * c[i] as u32 + 127) / 255) as u8),
+            _ => c,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -590,6 +626,7 @@ pub fn parse_scene_events(id: &str, m: &Meta, scenes: Vec<String>, handles: &Has
                     direction: member_vec3(m, eh, eo, LIGHT_DIR).unwrap_or([0.0; 3]),
                     colour: format!("{col_h:08x}"),
                     intensity: inten,
+                    flags: member_u64(m, eh, eo, meta7a::joaat("flags")).map(|f| format!("{f:016x}")),
                 });
             }
             FADE => {
@@ -764,6 +801,30 @@ mod tests {
             mem(ch::EVENT_START, 0x28, 0x21, 0),
             mem(ch::EVENT_END, 0x2c, 0x21, 0),
         ]
+    }
+
+    #[test]
+    fn light_event_flags_select_the_fields() {
+        let ev = |flags: Option<&str>| LightEvent {
+            start: 0.0,
+            end: 1.0,
+            entity: None,
+            position: [0.0; 3],
+            direction: [0.0; 3],
+            colour: "ff0080ff".into(),
+            intensity: 0.5,
+            flags: flags.map(Into::into),
+        };
+        let base = [51, 255, 255];
+        // Multiply bits alone change nothing.
+        let e = ev(Some("0000000000003000"));
+        assert_eq!((e.intensity_over(14.0), e.colour_over(base)), (14.0, base));
+        let e = ev(Some("000000000000000c"));
+        assert_eq!((e.intensity_over(14.0), e.colour_over(base)), (0.5, [255, 128, 0]));
+        let e = ev(Some("000000000000300c"));
+        assert_eq!((e.intensity_over(14.0), e.colour_over(base)), (7.0, [51, 128, 0]));
+        let e = ev(None);
+        assert_eq!((e.intensity_over(14.0), e.colour_over(base)), (0.5, [255, 128, 0]));
     }
 
     #[test]

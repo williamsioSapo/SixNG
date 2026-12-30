@@ -77,7 +77,8 @@ pub struct Light {
     pub fields: BTreeMap<String, serde_json::Value>,
 }
 
-/// The bulb model that goes with a light. It is not part of the lamp's model:
+/// The bulb model that goes with a light, or the lit picture of a monitor or TV
+/// (`le_screen_*`): both use the same fields. It is not part of the lamp's model:
 /// the engine creates it at run time, places it in the light's axes and drives
 /// its emission from the light.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -127,19 +128,31 @@ impl Light {
     }
 }
 
-/// Bulb key -> model name hash, from the decoded bulb table (a meta resource of
-/// `data.rpf`; map entries `Key` / `Item` with a `modelName`). Many keys are the
-/// model's own hash; entries without a model are left out.
-pub fn bulb_models(table: &serde_json::Value) -> BTreeMap<u32, u32> {
-    fn walk(v: &serde_json::Value, out: &mut BTreeMap<u32, u32>) {
+/// What a table entry names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulbModel {
+    /// joaat of the model name.
+    Name(u32),
+    /// 64-bit asset id (not matched to a file here).
+    Asset(u64),
+}
+
+/// Key ([`Bulb::key`]) -> model, from a decoded bulb table. There are two in
+/// `data.rpf`: `1b07f000` (names) and `1b366000` (larger, 64-bit ids). For most
+/// keys the key itself is the joaat of the model name, so a key that is missing
+/// here, or has only an [`BulbModel::Asset`], can be looked up by name.
+pub fn bulb_models(table: &serde_json::Value) -> BTreeMap<u32, BulbModel> {
+    fn walk(v: &serde_json::Value, out: &mut BTreeMap<u32, BulbModel>) {
         match v {
             serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
             serde_json::Value::Object(o) => {
-                let model = o.get("Item").and_then(|i| i.get("modelName")).and_then(|x| x.as_u64());
+                let model = o.get("Item").and_then(|i| i.get("modelName")).and_then(|x| match x {
+                    // The decoder writes 32-bit hashes as numbers and 64-bit ids as 16 hex digits.
+                    serde_json::Value::String(s) if s.len() == 16 => u64::from_str_radix(s, 16).ok().filter(|&m| m != 0).map(BulbModel::Asset),
+                    _ => x.as_u64().and_then(|m| u32::try_from(m).ok()).filter(|&m| m != 0).map(BulbModel::Name),
+                });
                 if let (Some(k), Some(m)) = (o.get("Key").and_then(|x| x.as_u64()), model) {
-                    if m != 0 {
-                        out.insert(k as u32, m as u32);
-                    }
+                    out.insert(k as u32, m);
                 }
                 o.values().for_each(|x| walk(x, out));
             }
@@ -651,8 +664,10 @@ mod tests {
             {"Key": 7, "Item": {"modelName": 7}},
             {"Key": 8, "Item": {"modelName": 99}},
             {"Key": 9, "Item": {"modelName": 0}},
+            {"Key": 10, "Item": {"modelName": "0123456789abcdef"}},
         ]}});
-        assert_eq!(bulb_models(&t), [(7, 7), (8, 99)].into_iter().collect());
+        let want = [(7, BulbModel::Name(7)), (8, BulbModel::Name(99)), (10, BulbModel::Asset(0x0123_4567_89ab_cdef))];
+        assert_eq!(bulb_models(&t), want.into_iter().collect());
     }
 
     #[test]
